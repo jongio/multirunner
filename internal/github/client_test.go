@@ -369,6 +369,211 @@ func TestQueuedJobLabelsPaginatesRunsAndJobsAndChecksActiveRuns(t *testing.T) {
 	}
 }
 
+func TestQueuedWorkflowJobs_UnfilteredFallbackWhenFilteredEmpty(t *testing.T) {
+	var (
+		unfilteredCalls int
+		srv             *httptest.Server
+	)
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/octo/hello/actions/runs":
+			status := r.URL.Query().Get("status")
+			if status != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{}})
+				return
+			}
+			unfilteredCalls++
+			if got := r.URL.Query().Get("per_page"); got != "20" {
+				t.Errorf("unfiltered per_page = %q, want 20", got)
+			}
+			if got := r.URL.Query().Get("page"); got != "" {
+				t.Errorf("unfiltered fallback must stay on page 1, got page=%q", got)
+			}
+			w.Header().Set("Link", "<"+srv.URL+r.URL.Path+"?per_page=20&page=2>; rel=\"next\"")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"workflow_runs": []map[string]any{
+					{
+						"id":     999,
+						"status": "completed",
+					},
+					{
+						"id":               50078710727,
+						"path":             ".github/workflows/ci.yml",
+						"event":            "push",
+						"head_branch":      "main",
+						"status":           "queued",
+						"triggering_actor": map[string]any{"login": "octocat"},
+					},
+				},
+			})
+		case "/repos/octo/hello/actions/runs/50078710727/jobs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jobs": []map[string]any{
+					{"status": "queued", "labels": []string{"self-hosted", "windows", "x64"}},
+				},
+			})
+		case "/repos/octo/hello/actions/runs/999/jobs":
+			t.Errorf("unexpected jobs request for completed run 999")
+			http.NotFound(w, r)
+		default:
+			t.Errorf("unexpected path = %s", r.URL.String())
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, config.ScopeRepo, "octo", "hello")
+	jobs, err := c.QueuedWorkflowJobs(context.Background())
+	if err != nil {
+		t.Fatalf("QueuedWorkflowJobs: %v", err)
+	}
+	if unfilteredCalls != 1 {
+		t.Fatalf("unfilteredCalls = %d, want 1", unfilteredCalls)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %#v, want 1", jobs)
+	}
+	if jobs[0].WorkflowPath != ".github/workflows/ci.yml" ||
+		jobs[0].Actor != "octocat" ||
+		jobs[0].Status != "queued" ||
+		len(jobs[0].Labels) != 3 || jobs[0].Labels[1] != "windows" {
+		t.Fatalf("job = %#v", jobs[0])
+	}
+}
+
+func TestQueuedWorkflowJobs_UnfilteredFallbackActiveStatuses(t *testing.T) {
+	activeStatuses := []string{"queued", "in_progress", "pending", "waiting", "requested", "action_required"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/octo/hello/actions/runs":
+			if r.URL.Query().Get("status") != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{}})
+				return
+			}
+			runs := make([]map[string]any, 0, len(activeStatuses)+2)
+			for i, st := range activeStatuses {
+				runs = append(runs, map[string]any{
+					"id":     int64(100 + i),
+					"status": st,
+				})
+			}
+			runs = append(runs,
+				map[string]any{"id": int64(900), "status": "completed"},
+				map[string]any{"id": int64(901), "status": ""},
+			)
+			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": runs})
+		default:
+			if r.URL.Path == "/repos/octo/hello/actions/runs/900/jobs" || r.URL.Path == "/repos/octo/hello/actions/runs/901/jobs" {
+				t.Errorf("unexpected jobs request for inactive run: %s", r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jobs": []map[string]any{
+					{"status": "queued", "labels": []string{"self-hosted"}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, config.ScopeRepo, "octo", "hello")
+	jobs, err := c.QueuedWorkflowJobs(context.Background())
+	if err != nil {
+		t.Fatalf("QueuedWorkflowJobs: %v", err)
+	}
+	if len(jobs) != len(activeStatuses) {
+		t.Fatalf("got %d jobs, want %d (%#v)", len(jobs), len(activeStatuses), jobs)
+	}
+	for i, want := range activeStatuses {
+		if jobs[i].Status != want {
+			t.Errorf("jobs[%d].Status = %q, want %q", i, jobs[i].Status, want)
+		}
+	}
+}
+
+func TestQueuedWorkflowJobs_NoUnfilteredFallbackWhenFilteredFindsRuns(t *testing.T) {
+	var unfilteredCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/octo/hello/actions/runs":
+			status := r.URL.Query().Get("status")
+			if status == "" {
+				unfilteredCalls++
+				t.Errorf("unexpected unfiltered fallback request when filtered queries already found runs")
+				_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{}})
+				return
+			}
+			if status == "queued" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"workflow_runs": []map[string]any{{"id": 101, "status": "queued"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{}})
+		case "/repos/octo/hello/actions/runs/101/jobs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jobs": []map[string]any{{"status": "queued", "labels": []string{"self-hosted"}}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, config.ScopeRepo, "octo", "hello")
+	jobs, err := c.QueuedWorkflowJobs(context.Background())
+	if err != nil {
+		t.Fatalf("QueuedWorkflowJobs: %v", err)
+	}
+	if unfilteredCalls != 0 {
+		t.Fatalf("unfilteredCalls = %d, want 0", unfilteredCalls)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %#v, want 1", jobs)
+	}
+}
+
+func TestQueuedWorkflowJobs_UnfilteredFallbackUsesETagCache(t *testing.T) {
+	var (
+		unfiltered200 int
+		unfiltered304 int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/octo/hello/actions/runs" {
+			http.NotFound(w, r)
+			return
+		}
+		status := r.URL.Query().Get("status")
+		etag := `"runs-` + status + `-v1"`
+		if r.Header.Get("If-None-Match") == etag {
+			if status == "" {
+				unfiltered304++
+			}
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if status == "" {
+			unfiltered200++
+		}
+		w.Header().Set("ETag", etag)
+		_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{}})
+	}))
+	defer srv.Close()
+
+	c, _ := newETagTestClient(t, srv, config.ScopeRepo, "octo", "hello")
+	if jobs, err := c.QueuedWorkflowJobs(context.Background()); err != nil || len(jobs) != 0 {
+		t.Fatalf("poll 1: jobs=%#v err=%v", jobs, err)
+	}
+	if jobs, err := c.QueuedWorkflowJobs(context.Background()); err != nil || len(jobs) != 0 {
+		t.Fatalf("poll 2: jobs=%#v err=%v", jobs, err)
+	}
+	if unfiltered200 != 1 || unfiltered304 != 1 {
+		t.Fatalf("unfiltered counts = (200:%d, 304:%d), want (1, 1)", unfiltered200, unfiltered304)
+	}
+}
+
 func TestPATTransportSetsAuth(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

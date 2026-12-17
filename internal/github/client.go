@@ -295,6 +295,8 @@ func (c *Client) RunnerBusy(ctx context.Context, runnerID int64) (bool, error) {
 	return out.GetBusy(), nil
 }
 
+const unfilteredFallbackPerPage = 20
+
 // QueuedWorkflowJobs returns queued jobs with the workflow metadata needed for
 // pool authorization. Org/enterprise scope returns nil because there is no
 // cheap repository workflow-runs endpoint for those scopes.
@@ -305,6 +307,17 @@ func (c *Client) QueuedWorkflowJobs(ctx context.Context) ([]QueuedJob, error) {
 	runsByID := make(map[int64]*github.WorkflowRun)
 	runIDs := make([]int64, 0)
 	seen := make(map[int64]struct{})
+	addRun := func(run *github.WorkflowRun) {
+		if run == nil {
+			return
+		}
+		id := run.GetID()
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			runIDs = append(runIDs, id)
+			runsByID[id] = run
+		}
+	}
 	for _, status := range []string{"queued", "in_progress", "pending"} {
 		opts := &github.ListWorkflowRunsOptions{
 			Status:      status,
@@ -316,17 +329,32 @@ func (c *Client) QueuedWorkflowJobs(ctx context.Context) ([]QueuedJob, error) {
 				return nil, fmt.Errorf("list %s workflow runs: %w", status, err)
 			}
 			for _, run := range runs.WorkflowRuns {
-				id := run.GetID()
-				if _, ok := seen[id]; !ok {
-					seen[id] = struct{}{}
-					runIDs = append(runIDs, id)
-					runsByID[id] = run
-				}
+				addRun(run)
 			}
 			if resp.NextPage == 0 {
 				break
 			}
 			opts.Page = resp.NextPage
+		}
+	}
+	// GitHub's status-filtered workflow-runs index can lag behind the unfiltered
+	// list and return 0 runs while active runs exist. Fall back to a single
+	// recent unfiltered page (ETag-cached by etagTransport) and filter
+	// client-side for active statuses so autoscale is not starved.
+	if len(runIDs) == 0 {
+		opts := &github.ListWorkflowRunsOptions{
+			ListOptions: github.ListOptions{PerPage: unfilteredFallbackPerPage},
+		}
+		runs, _, err := c.gh.Actions.ListRepositoryWorkflowRuns(ctx, c.owner, c.repo, opts)
+		if err != nil {
+			return nil, fmt.Errorf("list unfiltered workflow runs: %w", err)
+		}
+		if runs != nil {
+			for _, run := range runs.WorkflowRuns {
+				if isActiveWorkflowRunStatus(run.GetStatus()) {
+					addRun(run)
+				}
+			}
 		}
 	}
 	c.jobCache.prune(seen)
@@ -339,6 +367,15 @@ func (c *Client) QueuedWorkflowJobs(ctx context.Context) ([]QueuedJob, error) {
 		queued = append(queued, jobs...)
 	}
 	return queued, nil
+}
+
+func isActiveWorkflowRunStatus(status string) bool {
+	switch status {
+	case "queued", "in_progress", "pending", "waiting", "requested", "action_required":
+		return true
+	default:
+		return false
+	}
 }
 
 // QueuedJobLabels preserves the label-only view for diagnostics and callers
