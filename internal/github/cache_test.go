@@ -400,7 +400,7 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 			run200Calls++
 			var matching []map[string]any
 			for _, rs := range runs {
-				if rs.status == status {
+				if status == "" || rs.status == status {
 					matching = append(matching, map[string]any{
 						"id":               rs.id,
 						"path":             ".github/workflows/ci.yml",
@@ -449,7 +449,7 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 		return
 	}
 
-	// Poll 1 (cold): 3 run 200s + 2 job 200s.
+	// Poll 1 (cold): 3 filtered pages + 1 recent page + 2 job 200s.
 	jobs, err := c.QueuedWorkflowJobs(context.Background())
 	if err != nil {
 		t.Fatalf("poll 1: %v", err)
@@ -458,11 +458,11 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 		t.Fatalf("poll 1 jobs = %#v", jobs)
 	}
 	r200, r304, j200, j304 := resetCounts()
-	if r200 != 3 || r304 != 0 || j200 != 2 || j304 != 0 {
-		t.Fatalf("poll 1 counts = (%d,%d,%d,%d), want (3,0,2,0)", r200, r304, j200, j304)
+	if r200 != 4 || r304 != 0 || j200 != 2 || j304 != 0 {
+		t.Fatalf("poll 1 counts = (%d,%d,%d,%d), want (4,0,2,0)", r200, r304, j200, j304)
 	}
 
-	// Poll 2 (unchanged within TTL): 3 run 304s, 0 job HTTP requests at all
+	// Poll 2 (unchanged within TTL): 4 run 304s, 0 job HTTP requests at all
 	// (including the in_progress run that had 0 queued jobs).
 	now = now.Add(30 * time.Second)
 	jobs, err = c.QueuedWorkflowJobs(context.Background())
@@ -473,8 +473,8 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 		t.Fatalf("poll 2 jobs = %#v", jobs)
 	}
 	r200, r304, j200, j304 = resetCounts()
-	if r200 != 0 || r304 != 3 || j200 != 0 || j304 != 0 {
-		t.Fatalf("poll 2 counts = (%d,%d,%d,%d), want (0,3,0,0)", r200, r304, j200, j304)
+	if r200 != 0 || r304 != 4 || j200 != 0 || j304 != 0 {
+		t.Fatalf("poll 2 counts = (%d,%d,%d,%d), want (0,4,0,0)", r200, r304, j200, j304)
 	}
 
 	// Poll 3 (run 101 UpdatedAt advances and gains a second queued job; run 102 unchanged):
@@ -498,8 +498,8 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 		t.Fatalf("poll 3 jobs = %#v, want 2", jobs)
 	}
 	r200, r304, j200, j304 = resetCounts()
-	if r200 != 3 || r304 != 0 || j200 != 1 || j304 != 0 {
-		t.Fatalf("poll 3 counts = (%d,%d,%d,%d), want (3,0,1,0)", r200, r304, j200, j304)
+	if r200 != 4 || r304 != 0 || j200 != 1 || j304 != 0 {
+		t.Fatalf("poll 3 counts = (%d,%d,%d,%d), want (4,0,1,0)", r200, r304, j200, j304)
 	}
 
 	// Poll 4 (same-second status transition queued -> in_progress on run 101 without UpdatedAt change):
@@ -517,8 +517,8 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 		t.Fatalf("poll 4 jobs = %#v", jobs)
 	}
 	r200, r304, j200, j304 = resetCounts()
-	if r200 != 3 || r304 != 0 || j200 != 0 || j304 != 1 {
-		t.Fatalf("poll 4 counts = (%d,%d,%d,%d), want (3,0,0,1)", r200, r304, j200, j304)
+	if r200 != 4 || r304 != 0 || j200 != 0 || j304 != 1 {
+		t.Fatalf("poll 4 counts = (%d,%d,%d,%d), want (4,0,0,1)", r200, r304, j200, j304)
 	}
 
 	// Poll 5 (advance clock past 5m TTL): job cache expires, both runs revalidate via ETag 304 (0 quota!).
@@ -531,8 +531,8 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 		t.Fatalf("poll 5 jobs = %#v", jobs)
 	}
 	r200, r304, j200, j304 = resetCounts()
-	if r200 != 0 || r304 != 3 || j200 != 0 || j304 != 2 {
-		t.Fatalf("poll 5 counts = (%d,%d,%d,%d), want (0,3,0,2)", r200, r304, j200, j304)
+	if r200 != 0 || r304 != 4 || j200 != 0 || j304 != 2 {
+		t.Fatalf("poll 5 counts = (%d,%d,%d,%d), want (0,4,0,2)", r200, r304, j200, j304)
 	}
 
 	// Poll 6 (immediately after TTL refresh): job cache is hot again -> 0 job HTTP requests.
@@ -541,8 +541,8 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 		t.Fatalf("poll 6: %v", err)
 	}
 	r200, r304, j200, j304 = resetCounts()
-	if r200 != 0 || r304 != 3 || j200 != 0 || j304 != 0 {
-		t.Fatalf("poll 6 counts = (%d,%d,%d,%d), want (0,3,0,0)", r200, r304, j200, j304)
+	if r200 != 0 || r304 != 4 || j200 != 0 || j304 != 0 {
+		t.Fatalf("poll 6 counts = (%d,%d,%d,%d), want (0,4,0,0)", r200, r304, j200, j304)
 	}
 
 	// Poll 7 (run 102 completes and disappears): pruned from jobCache.

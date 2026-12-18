@@ -295,8 +295,6 @@ func (c *Client) RunnerBusy(ctx context.Context, runnerID int64) (bool, error) {
 	return out.GetBusy(), nil
 }
 
-const unfilteredFallbackPerPage = 20
-
 // QueuedWorkflowJobs returns queued jobs with the workflow metadata needed for
 // pool authorization. Org/enterprise scope returns nil because there is no
 // cheap repository workflow-runs endpoint for those scopes.
@@ -337,23 +335,18 @@ func (c *Client) QueuedWorkflowJobs(ctx context.Context) ([]QueuedJob, error) {
 			opts.Page = resp.NextPage
 		}
 	}
-	// GitHub's status-filtered workflow-runs index can lag behind the unfiltered
-	// list and return 0 runs while active runs exist. Fall back to a single
-	// recent unfiltered page (ETag-cached by etagTransport) and filter
-	// client-side for active statuses so autoscale is not starved.
-	if len(runIDs) == 0 {
-		opts := &github.ListWorkflowRunsOptions{
-			ListOptions: github.ListOptions{PerPage: unfilteredFallbackPerPage},
-		}
-		runs, _, err := c.gh.Actions.ListRepositoryWorkflowRuns(ctx, c.owner, c.repo, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list unfiltered workflow runs: %w", err)
-		}
-		if runs != nil {
-			for _, run := range runs.WorkflowRuns {
-				if isActiveWorkflowRunStatus(run.GetStatus()) {
-					addRun(run)
-				}
+	// GitHub's status indexes can omit active runs even when they return matches.
+	// Supplement every poll with just the first ETag-cached page of recent runs.
+	recent, _, err := c.gh.Actions.ListRepositoryWorkflowRuns(ctx, c.owner, c.repo, &github.ListWorkflowRunsOptions{
+		ListOptions: github.ListOptions{PerPage: 100},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list unfiltered workflow runs: %w", err)
+	}
+	if recent != nil {
+		for _, run := range recent.WorkflowRuns {
+			if isActiveWorkflowRunStatus(run.GetStatus()) {
+				addRun(run)
 			}
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"testing"
 
 	"github.com/google/go-github/v66/github"
@@ -146,7 +147,7 @@ func TestQueuedJobLabels(t *testing.T) {
 		switch r.URL.Path {
 		case "/repos/octo/hello/actions/runs":
 			status := r.URL.Query().Get("status")
-			if status != "queued" && status != "in_progress" && status != "pending" {
+			if status != "" && status != "queued" && status != "in_progress" && status != "pending" {
 				t.Errorf("status query = %q", status)
 			}
 			if status == "in_progress" || status == "pending" {
@@ -324,6 +325,8 @@ func TestQueuedJobLabelsPaginatesRunsAndJobsAndChecksActiveRuns(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{{"id": 201}}})
 			case r.URL.Query().Get("status") == "pending":
 				_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{{"id": 301}}})
+			case r.URL.Query().Get("status") == "" && page == "":
+				_, _ = io.WriteString(w, `{"workflow_runs":[]}`)
 			default:
 				t.Errorf("unexpected runs query = %q", r.URL.RawQuery)
 			}
@@ -369,7 +372,7 @@ func TestQueuedJobLabelsPaginatesRunsAndJobsAndChecksActiveRuns(t *testing.T) {
 	}
 }
 
-func TestQueuedWorkflowJobs_UnfilteredFallbackWhenFilteredEmpty(t *testing.T) {
+func TestQueuedWorkflowJobs_UnfilteredWhenFilteredEmpty(t *testing.T) {
 	var (
 		unfilteredCalls int
 		srv             *httptest.Server
@@ -383,13 +386,15 @@ func TestQueuedWorkflowJobs_UnfilteredFallbackWhenFilteredEmpty(t *testing.T) {
 				return
 			}
 			unfilteredCalls++
-			if got := r.URL.Query().Get("per_page"); got != "20" {
-				t.Errorf("unfiltered per_page = %q, want 20", got)
+			if got := r.URL.Query().Get("per_page"); got != "100" {
+				t.Errorf("unfiltered per_page = %q, want 100", got)
 			}
 			if got := r.URL.Query().Get("page"); got != "" {
-				t.Errorf("unfiltered fallback must stay on page 1, got page=%q", got)
+				t.Errorf("unfiltered query must stay on page 1, got page=%q", got)
+				http.NotFound(w, r)
+				return
 			}
-			w.Header().Set("Link", "<"+srv.URL+r.URL.Path+"?per_page=20&page=2>; rel=\"next\"")
+			w.Header().Set("Link", "<"+srv.URL+r.URL.Path+"?per_page=100&page=2>; rel=\"next\"")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"workflow_runs": []map[string]any{
 					{
@@ -441,7 +446,7 @@ func TestQueuedWorkflowJobs_UnfilteredFallbackWhenFilteredEmpty(t *testing.T) {
 	}
 }
 
-func TestQueuedWorkflowJobs_UnfilteredFallbackActiveStatuses(t *testing.T) {
+func TestQueuedWorkflowJobs_UnfilteredActiveStatuses(t *testing.T) {
 	activeStatuses := []string{"queued", "in_progress", "pending", "waiting", "requested", "action_required"}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -492,49 +497,75 @@ func TestQueuedWorkflowJobs_UnfilteredFallbackActiveStatuses(t *testing.T) {
 	}
 }
 
-func TestQueuedWorkflowJobs_NoUnfilteredFallbackWhenFilteredFindsRuns(t *testing.T) {
-	var unfilteredCalls int
+func TestQueuedWorkflowJobs_PartialFilteredResults(t *testing.T) {
+	const path = "/repos/example-org/sample-repo/actions/runs"
+	recent := []map[string]any{{"id": 101, "status": "pending"}}
+	for id := 1; id <= 21; id++ {
+		recent = append(recent, map[string]any{"id": id, "status": "completed"})
+	}
+	recent = append(recent, map[string]any{"id": 102, "status": "queued"}) // Position 23.
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/octo/hello/actions/runs":
-			status := r.URL.Query().Get("status")
-			if status == "" {
-				unfilteredCalls++
-				t.Errorf("unexpected unfiltered fallback request when filtered queries already found runs")
-				_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{}})
-				return
+		case path:
+			switch r.URL.Query().Get("status") {
+			case "pending":
+				_, _ = io.WriteString(w, `{"workflow_runs":[{"id":101,"status":"pending","head_branch":"main"}]}`)
+			case "":
+				limit, err := strconv.Atoi(r.URL.Query().Get("per_page"))
+				if err != nil || limit <= 0 {
+					http.Error(w, "invalid per_page", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": recent[:min(limit, len(recent))]})
+			default:
+				_, _ = io.WriteString(w, `{"workflow_runs":[]}`)
 			}
-			if status == "queued" {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"workflow_runs": []map[string]any{{"id": 101, "status": "queued"}},
-				})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{}})
-		case "/repos/octo/hello/actions/runs/101/jobs":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"jobs": []map[string]any{{"status": "queued", "labels": []string{"self-hosted"}}},
-			})
+		case path + "/101/jobs", path + "/102/jobs":
+			_, _ = io.WriteString(w, `{"jobs":[{"status":"queued","labels":["self-hosted"]}]}`)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
-	c := newTestClient(t, srv, config.ScopeRepo, "octo", "hello")
+	c := newTestClient(t, srv, config.ScopeRepo, "example-org", "sample-repo")
 	jobs, err := c.QueuedWorkflowJobs(context.Background())
 	if err != nil {
 		t.Fatalf("QueuedWorkflowJobs: %v", err)
 	}
-	if unfilteredCalls != 0 {
-		t.Fatalf("unfilteredCalls = %d, want 0", unfilteredCalls)
-	}
-	if len(jobs) != 1 {
-		t.Fatalf("jobs = %#v, want 1", jobs)
+	if len(jobs) != 2 || jobs[0].Status != "pending" || jobs[0].Ref != "main" || jobs[1].Status != "queued" {
+		t.Fatalf("jobs = %#v, want filtered pending run and queued run at position 23 exactly once", jobs)
 	}
 }
 
-func TestQueuedWorkflowJobs_UnfilteredFallbackUsesETagCache(t *testing.T) {
+func TestQueuedWorkflowJobs_UnfilteredErrorAfterFilteredMatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/example-org/sample-repo/actions/runs" {
+			t.Errorf("unexpected request: %s", r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Query().Get("status") {
+		case "pending":
+			_, _ = io.WriteString(w, `{"workflow_runs":[{"id":101,"status":"pending"}]}`)
+		case "":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		default:
+			_, _ = io.WriteString(w, `{"workflow_runs":[]}`)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv, config.ScopeRepo, "example-org", "sample-repo")
+	jobs, err := c.QueuedWorkflowJobs(context.Background())
+	var apiErr *github.ErrorResponse
+	if jobs != nil || !errors.As(err, &apiErr) || apiErr.Response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("jobs = %#v, err = %v, want no jobs and wrapped 503", jobs, err)
+	}
+}
+
+func TestQueuedWorkflowJobs_UnfilteredUsesETagCache(t *testing.T) {
 	var (
 		unfiltered200 int
 		unfiltered304 int
